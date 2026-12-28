@@ -1,0 +1,8 @@
+# Ignore everything, then allow only the files that belong here.
+# A rules file, scan or terminal capture can't be added by accident.
+*
+!.gitignore
+!README.md
+!LICENSE
+!redacted.pl
+!redacted_test.pl
