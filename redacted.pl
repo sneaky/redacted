@@ -19,10 +19,12 @@
 #  * Hostnames, usernames, file paths, MACs and private IPs are kept.
 #  * It cannot see inside base64, compressed or encrypted text.
 #  * Ghostty writes the raw terminal text to a temp file. It is deleted as soon as
-#    it is opened, but kill -9 or a crash at the wrong moment could leave it behind.
+#    it has been read, but kill -9 or a crash at the wrong moment could leave it behind.
+#  * Cmd+K at a prompt can leave old text in Ghostty's scrollback, where you can't see
+#    it but this still captures it. The README has a fix, and what the fix misses.
 #  * Clipboard managers, and Apple's Universal Clipboard, may keep or sync a copy.
 #
-# It makes no network connections and only runs pbcopy, pbpaste and osascript.
+# It makes no network connections and only runs pbcopy and osascript.
 use strict;
 use warnings;
 use Cwd qw(realpath);
@@ -31,22 +33,31 @@ use Fcntl qw(:DEFAULT :mode);
 use File::Basename qw(dirname);
 use File::Temp ();
 use Getopt::Long qw(:config no_ignore_case bundling);
+use POSIX ();
 use Socket qw(inet_pton AF_INET6);
 
 my $BIN = '/usr/bin';    # fixed paths, so $PATH can't substitute another program
 umask 077;
 
-my $waiting = 0;         # true while Ghostty may still hand us a raw file
-$SIG{$_} = sub { exit 130 } for qw(INT TERM HUP);
+my $asked;               # osascript, while Ghostty may still hand us a raw file
+my $said = '';           # its answer: the raw file's path, "none" or "unsure"
+my ($stuck, $gone);      # a file we couldn't open or delete, and whether we deleted ours
+my @STOP = qw(INT TERM HUP);
+$SIG{$_} = sub { @SIG{@STOP} = ('IGNORE') x @STOP; exit 130 } for @STOP;
 $SIG{PIPE} = 'IGNORE';
 END {
     my $code = $?;
-    if ($waiting) {
-        my $fh = eval { take_raw_file(clipboard()) };
-        close $fh if $fh;
-        eval { set_clipboard('') };
+    if ($asked) {
+        print STDERR "redacted: waiting for Ghostty, so no unredacted copy is left behind\n" if $code == 130;
+        if (may_have_saved()) { eval { take_raw_file() }; report() }
     }
     $? = $code;
+}
+
+sub report {
+    print STDERR $gone ? "redacted: cleaned up. The unredacted copy was deleted.\n"
+        : $stuck ? "redacted: NOT cleaned up. This file may be unredacted. Check it, then delete it yourself: $stuck\n"
+        : qq{redacted: cleanup NOT confirmed. Ghostty may have left an unredacted copy. To check: find "\$TMPDIR" -maxdepth 2 -name screen.txt\n};
 }
 
 my ($out, $force, $help);
@@ -56,9 +67,10 @@ if ($help) { print $usage; exit 0 }
 die "redacted: unexpected argument '$ARGV[0]' (did you mean -o $ARGV[0]?)\n" if @ARGV;
 check_target($out, $force) if defined $out;
 
-# Replacements use two characters that can't occur in the input, so text that
-# merely looks like "<label>" is never mistaken for something already hidden.
-my ($L, $R) = ("\x{FDD0}", "\x{FDD1}");
+# Three characters that clean() strips from the input, so only this script can add
+# them. $L and $R wrap a label, so text that merely looks like "<label>" is never
+# mistaken for something already hidden. $P marks a prompt line.
+my ($L, $R, $P) = ("\x{FDD0}", "\x{FDD1}", "\x{FDD2}");
 my %count;
 sub hit { my $label = shift; $count{$label}++; return "$L$label$R" }
 
@@ -66,10 +78,13 @@ my ($rules, $keep) = load_rules("$ENV{HOME}/.config/redacted/rules");
 
 my $screen = -t STDIN;
 my $text   = $screen ? capture_ghostty() : do { binmode STDIN; local $/; my $s = <STDIN>; defined $s ? $s : '' };
+# Our reserved characters, as bytes. The decoder would turn them into U+FFFD first,
+# and one inside a label ("pass?word=") would then stop it from matching.
+$text =~ s/\xEF\xB7[\x90-\xAF]//g;
 $text = redact(clean(decode('UTF-8', $text), $screen));
 $text =~ s/$L/</g; $text =~ s/$R/>/g;
 $text =~ s/\A\n+//; $text =~ s/\s*\z/\n/;
-die "redacted: nothing to copy\n" unless $text =~ /\S/;
+die 'redacted: nothing to copy', ($screen ? ' yet. Run something first.' : ''), "\n" unless $text =~ /\S/;
 
 my $bytes = encode('UTF-8', $text);
 my $where;
@@ -94,19 +109,58 @@ sub clean {
     $t =~ s/[\x00-\x08\x0B-\x1F\x7F-\x9F]//g;
     $t =~ s/[\x{AD}\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2060}-\x{2069}\x{FEFF}]//g;  # invisible
     my $pua = qr/[\x{E000}-\x{F8FF}\x{F0000}-\x{FFFFD}]/;
+    # A symbol counts as a prompt under a powerline, or if this command's own prompt
+    # uses it. Other symbols are usually file icons.
+    my $end = $is_screen ? last_line($t) : '';
+    my $own = $end =~ /^\s*($pua)\s/ ? $1 : '';
+    # This command as typed: a prompt we know, then "redacted", then only options or
+    # another command. A line that just mentions the word is output.
+    my $typed = length $end < 1000 && $end =~ m{
+        ^(?: \s*$pua | .*[\x{E0B0}-\x{E0B7}] | \$ | \x{276F}             # icon, powerline, plain
+           | \S+@\S+[ ]\S+[ ]% | \S+@\S+[\$\#] | \[\S+@\S+[ ]\S+\][\$\#] )   # zsh, bash
+        \s+ (?:.*[;&|]\s*)? (?:\S*/)?redacted (?:\s+-.*|\s*[;&|].*)? \z}x;
+    my $under = 0;
     $t = join "\n", map {
         my $l = $_;
-        if ($l =~ /[\x{E0B0}-\x{E0B7}]/) {                              # powerline prompt
-            $l =~ s/$pua/ /g; $l =~ s/\s+/ /g; $l =~ s/^ | $//g; $l = "# $l";
+        my $bar = $l =~ /[\x{E0B0}-\x{E0B7}]/;
+        if ($bar) {                                                     # powerline prompt
+            $l =~ s/$pua/ /g; $l =~ s/\s+/ /g; $l =~ s/^ | $//g; $l = "$P# $l";
+        } elsif ($l =~ /^\s*($pua)(?=\s|$)/ && ($under || $1 eq $own)) {
+            $l =~ s/^\s*$pua/$P\$/;                                     # prompt symbol -> $
         }
-        $l =~ s/^\s*$pua(?=\s|$)/\$/;                                   # prompt symbol -> $
+        $under = $bar;
         $l =~ s/$pua//g;
         $l =~ s/\s+$//;
         $l;
     } split /\n/, $t, -1;
     $t =~ s/\n{3,}/\n\n/g;
-    $t =~ s/\n*(?:# [^\n]*\n)?[^\n]*\bredacted\b[^\n]*\s*\z/\n/ if $is_screen;   # this command
+    if ($is_screen) {
+        # This command. The row above it stays: usually it's the top of the same prompt,
+        # but it can't be told apart from the last line of some output.
+        $t = drop_last_line($t) if $typed;
+        # Prompts with nothing typed, only at the very top, where Cmd+K leaves them.
+        # Further down, one could be real output, such as a saved terminal log.
+        $t =~ s/\A\n*(?:$P# [^\n]*\n$P\$(?:\n+(?=$P)|\s*\z))+//;
+        $t =~ s/\A\n*Last login: [^\n]* on (?:ttys\d+|console)(?:\n+|\z)//;  # new window banner
+        # In a new or cleared window, the top of our own prompt is all that's left.
+        $t = '' if $typed && length $own && $t =~ /\A\n*$P# [^\n]*\s*\z/;
+    }
+    $t =~ s/$P//g;
     return $t;
+}
+
+# The last line with anything on it, and the text without that line.
+sub last_line {
+    my $t = shift;
+    $t =~ s/\s+\z//;
+    return substr $t, rindex($t, "\n") + 1;
+}
+
+sub drop_last_line {
+    my $t = shift;
+    $t =~ s/\s+\z//;
+    my $at = rindex $t, "\n";
+    return $at < 0 ? '' : substr $t, 0, $at;
 }
 
 # ==== redaction ============================================================
@@ -347,69 +401,102 @@ sub write_file {
 # ==== clipboard and Ghostty ================================================
 sub set_clipboard {
     local $ENV{LC_ALL} = 'en_US.UTF-8';
+    local @SIG{@STOP} = ('IGNORE') x @STOP;      # stopping halfway could copy half, or nothing
     open my $p, '|-', "$BIN/pbcopy" or die "redacted: can't run pbcopy: $!\n";
     binmode $p;
     my $ok = print {$p} $_[0];
     close $p && $ok or die "redacted: pbcopy failed, so the clipboard may not hold the result\n";
 }
 
-sub clipboard {
-    open my $p, '-|', "$BIN/pbpaste" or die "redacted: can't run pbpaste: $!\n";
-    my $s = do { local $/; <$p> };
-    close $p;
-    return defined $s ? $s : '';
+# Asks Ghostty to save the terminal we run in, found by its tty: the front window could
+# be a different one by now. (Ghostty 1.3 and older can't look a terminal up this way.)
+#
+# The path comes back on the clipboard, where another capture's path could land too. So
+# this compares the clipboard's change count. Ghostty changes the clipboard once, before
+# it answers. If the count went up by exactly one, that change was ours, and so is the path.
+# The count has to be read last: it goes up just before new contents land.
+sub ask {
+    my $tty = shift;
+    return map { ('-e', $_) } split /\n/, <<"END_OF_SCRIPT";
+use framework "AppKit"
+set theBoard to current application's NSPasteboard's generalPasteboard()
+tell application "Ghostty" to set theTerminal to first terminal whose tty is "$tty"
+set countBefore to (theBoard's changeCount()) as integer
+try
+tell application "Ghostty" to set didSave to (perform action "write_screen_file:copy" on theTerminal)
+if didSave is false then return "none"
+set thePath to theBoard's stringForType:"public.utf8-plain-text"
+set countAfter to (theBoard's changeCount()) as integer
+if countAfter is (countBefore + 1) and thePath is not missing value then return thePath as text
+end try
+return "unsure"
+END_OF_SCRIPT
 }
 
-# Accept only a regular file we own, in the system temp folder. Delete it as soon
-# as it is open: the text stays readable here, but is gone from the disk listing.
+# Wait for osascript's answer. False if Ghostty was never asked, or saved nothing.
+# sysread, because Ctrl+C can interrupt this and END then has to carry on where it was.
+sub may_have_saved {
+    while (defined fileno $asked) {
+        my $n = sysread $asked, $said, 4096, length $said;
+        last unless $n || !defined $n && $! == POSIX::EINTR();
+    }
+    my $ended = close $asked;
+    return $said ne "none\n" if length $said;
+    return $ended || $? & 127;                                          # no answer: only a plain failure means it never asked
+}
+
+# Read our raw file, delete it and return the text. The checks are a second line of
+# defence, in case the path is not what we expect.
 sub take_raw_file {
-    my $path = shift;
-    $path =~ s/\s+\z//;
+    chomp(my $path = $said);
     return unless $path =~ m{^/[^\n\0]+\z};
     my @st = lstat $path or return;
-    return unless S_ISREG($st[2]) && $st[4] == $>;
+    return unless S_ISREG($st[2]) && $st[4] == $> && $st[9] >= $^T;
     my $real = realpath($path);
-    return unless defined $real && $real =~ m{^(?:/private)?/(?:var/folders|tmp)/.+};
+    return unless defined $real && $real =~ m{^(?:/private)?/(?:var/folders|tmp)/(?:.+/)?[\w-]{22}/screen\.txt\z};
+    $stuck = $real;
     sysopen my $fh, $real, O_RDONLY | O_NOFOLLOW or return;
     my @now = stat $fh;
     return unless $now[0] == $st[0] && $now[1] == $st[1];
-    unlink $real or warn "redacted: delete this yourself, it is NOT redacted: $real\n";
-    rmdir dirname($real);                                               # only works if empty
     binmode $fh;
-    return $fh;
+    my $raw = do { local $/; <$fh> };
+    $gone = unlink $real if defined $raw;
+    rmdir dirname($real);                                               # only works if empty
+    return $raw;
 }
 
 sub grab {
-    my $action = shift;
-    set_clipboard('redacted-waiting');
-    $waiting = 1;
-    open my $p, '-|', "$BIN/osascript", '-e',
-        qq{tell application "Ghostty" to perform action "$action:copy" on focused terminal of selected tab of front window}
-        or die "redacted: can't run osascript: $!\n";
-    { local $/; my $ignored = <$p> }
-    close $p or die "redacted: Ghostty refused. Check System Settings > Privacy & Security > Automation.\n";
-    for (1 .. 60) {
-        if (my $fh = take_raw_file(clipboard())) {
-            $waiting = 0;
-            local $/; my $s = <$fh>;
-            return defined $s ? $s : '';
-        }
-        select undef, undef, undef, 0.05;
+    my $tty = shift;
+    {
+        # Ctrl+C must not stop osascript. Ghostty would write the file anyway, and we
+        # would have no way to know when.
+        local @SIG{@STOP} = ('IGNORE') x @STOP;
+        open $asked, '-|', "$BIN/osascript", ask($tty)
+            or do { undef $asked; die "redacted: can't run osascript: $!\n" };
     }
-    return undef;
+    if (!may_have_saved()) {
+        undef $asked;
+        die length $said ? "redacted: Ghostty couldn't save this terminal\n"
+            : "redacted: Ghostty refused. This needs Ghostty 1.4 or later, and permission in System Settings > Privacy & Security > Automation.\n";
+    }
+    my $raw = take_raw_file();
+    return undef unless defined $raw;
+    report() unless $gone;
+    undef $asked;
+    return $raw;
 }
 
 sub capture_ghostty {
     die "redacted: nothing piped in, and this isn't a local Ghostty window\n"
-        if ($ENV{TERM_PROGRAM} || '') ne 'ghostty' || $ENV{TMUX} || $ENV{SSH_CONNECTION};
-    my $now = grab('write_screen_file');
-    die "redacted: Ghostty didn't return the screen contents\n" unless defined $now;
-    my $history = grab('write_scrollback_file');
-    die "redacted: Ghostty didn't return the scrollback\n" unless defined $history;
-    set_clipboard('');
-    (my $h = $history) =~ s/\s+\z//;
-    # some versions include scrollback in the screen file, some don't
-    return $now if !length $h || index($now, $h) == 0;
-    $history .= "\n" unless $history =~ /\n\z/;
-    return $history . $now;
+        if ($ENV{TERM_PROGRAM} || '') ne 'ghostty' || grep { $ENV{$_} } qw(TMUX STY ZELLIJ SSH_CONNECTION);
+    my ($tty) = (POSIX::ttyname(0) || '') =~ m{\A(/dev/[\w/]+)\z}
+        or die "redacted: can't tell which terminal this is\n";
+    # Ghostty's "screen" is the scrollback plus what's visible, so one file has it all.
+    # Asking for the scrollback on its own gets no answer until something scrolls.
+    my $raw = grab($tty);
+    if (!defined $raw) {
+        @SIG{@STOP} = ('IGNORE') x @STOP;        # Perl drops our handlers before END, which still has to clean up
+        die "redacted: Ghostty didn't return the screen contents\n";
+    }
+    return $raw;
 }

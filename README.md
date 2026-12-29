@@ -2,14 +2,14 @@
 
 Hides secrets, email addresses and public IPs in terminal output, so it's safer to paste into an AI chat, a ticket or a forum.
 
-It runs entirely on your machine. It makes no network connections and only runs `pbcopy`, `pbpaste` and `osascript`.
+It runs entirely on your machine. It makes no network connections and only runs `pbcopy` and `osascript`.
 
 **It's a safety net, not a guarantee.** Always read the result before you share it.
 
 ## What you need
 
 - macOS and Perl, using only modules that come with Perl
-- [Ghostty](https://ghostty.org) 1.3 or later, only for capturing the whole terminal. Piping works in any terminal.
+- [Ghostty](https://ghostty.org) 1.4 or later, only for capturing the whole terminal. Older versions can't look up which window a command is running in. Piping works in any terminal.
 
 On Linux, only piping with `-o file` works, because there's no `pbcopy`.
 
@@ -22,6 +22,14 @@ perl redacted_test.pl redacted.pl
 ```
 
 There should be no lines starting with `not ok`.
+
+To check it against the real Ghostty as well, run this in a new Ghostty window. It takes about two minutes, uses your clipboard, fills the window's scrollback and opens a second window, so don't type or click until it finishes:
+
+```
+perl redacted_live_test.pl ./redacted.pl
+```
+
+Every line should say `PASS`.
 
 ## Install
 
@@ -48,7 +56,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 - Add `-f` to replace an existing file.
 - Include `2>&1`, or error messages skip the pipe.
-- Press Cmd+K first if you only want what comes next.
+- To capture only what comes next, press Cmd+K **twice** first, or [fix Cmd+K](#fix-cmdk) so once is enough.
 - macOS may ask for permission to control Ghostty the first time.
 
 Example:
@@ -61,7 +69,7 @@ $ pbpaste
 
 ## Which terminals work
 
-| | Ghostty 1.3+ | Other Mac terminals |
+| | Ghostty 1.4+ | Other Mac terminals |
 |---|---|---|
 | Piping a command into `redacted` | Yes | Yes |
 | Running `redacted` alone to capture everything | Yes | Not yet |
@@ -74,7 +82,20 @@ pbpaste | redacted
 
 Don't paste anywhere until you've run it. Until then, the clipboard still holds the raw text.
 
-Whole-terminal capture also doesn't work inside tmux or an SSH session. For SSH, type `exit` first, then run `redacted` on your Mac. The session's output is still in the scrollback.
+Whole-terminal capture also doesn't work inside tmux, GNU Screen, Zellij or an SSH session. For SSH, type `exit` first, then run `redacted` on your Mac. The session's output is still in the scrollback.
+
+## Fix Cmd+K
+
+On Ghostty 1.4, pressing Cmd+K at a prompt deletes the old scrollback, but then moves whatever was still on screen into it. The window looks empty, and `redacted` still captures that text.
+
+A second press removes it. To make one press do both, add this to `~/.config/ghostty/config`, then reload it with Cmd+Shift+, (comma):
+
+```
+keybind = performable:super+k=clear_screen
+keybind = chain=clear_screen
+```
+
+**This misses one thing.** Text you've typed but not run when you press Cmd+K is still captured, even if you delete it afterward. Press Ctrl+U to delete it first, then Cmd+K.
 
 ## Your own labels (optional)
 
@@ -107,7 +128,9 @@ Private IPs, hostnames, usernames, file paths, MAC addresses, public keys and SS
 - Secrets split across lines, for example by tmux
 - Anything inside base64, compressed or encrypted text
 
-To capture the terminal, Ghostty writes the raw text to a temp file. The script deletes it as soon as it opens it, but a crash or `kill -9` at the wrong moment could leave it behind. Clipboard managers may also keep a copy of the result.
+It also can't tell what you meant to clear. See [Fix Cmd+K](#fix-cmdk).
+
+To capture the terminal, Ghostty writes the raw text to a temp file and puts the file's path on the clipboard. The script deletes the file as soon as it has read it, but a crash or `kill -9` at the wrong moment could leave it behind. If something else changes the clipboard at the same moment, the script can't be sure which file is its own. It then stops, leaves the file alone and tells you how to find it. Clipboard managers may also keep a copy of the result.
 
 ## Where it came from
 
