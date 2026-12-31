@@ -1,6 +1,6 @@
 # redacted
 
-Hides secrets, email addresses and public IPs in terminal output, so it's safer to paste into an AI chat, a ticket or a forum.
+Hides secrets, email addresses, public IPs, MAC addresses and disk serial numbers in terminal output, so it's safer to paste into an AI chat, a ticket or a forum.
 
 It runs entirely on your machine. It makes no network connections and only runs `pbcopy` and `osascript`.
 
@@ -105,28 +105,58 @@ Put them in `~/.config/redacted/rules`, one per line:
 203.0.113.10 => my-server
 some-account-id => account
 keep example.com
+keep *.example.com
 ```
 
-The first two replace exact text with a label. `keep` stops addresses at that domain from being hidden as emails.
+The first two replace exact text with a label. `keep example.com` stops `user@example.com` from being hidden as an email. `keep *.example.com` does the same for `user@host.example.com`. Neither covers the other, so add both if you want both. Endings such as `*.com` and `*.co.uk` are refused.
 
 This file holds the real values you're hiding, so **don't share it**. Run `chmod 600` on it. A line the script can't read stops it on purpose, because skipping it would leak that value.
 
 ## What it hides
 
 - Private keys, passwords, API keys, cookies and tokens, by label (`password=...`) or by known shape
-- Credentials in URLs, common config formats and Kubernetes Secrets
+- Credentials in URLs, common config formats, Kubernetes Secrets and SQL, and the keys private torrent trackers put in links
+- Passwords typed into common commands, such as `docker login -p`, `mysql -p`, `ldapsearch -w`, `redis-cli -a` and `nxc -p`
+- Password hashes, including qBittorrent's, Windows `LM:NT` pairs, NetNTLM and Kerberos
+- Keys and tokens from Wazuh, CrowdSec, Proxmox, OPNsense, Grafana and Forgejo, in the formats those programs print
+- Private keys stored as base64. A certificate stored that way on its own is kept, but one encoded together with a private key is hidden with it.
+- One-time code seeds, recovery codes, and BitLocker and FileVault recovery keys
 - Email addresses, and public IPv4 and IPv6 addresses
+- MAC addresses in every common notation, and inside IPv6 addresses built from one
+- Disk serial numbers and WWNs, by label, in `lsblk` tables, in `smartd` logs and in `/dev/disk/by-id` names. A by-id name doesn't show where the serial number starts, so everything after the first word of the model is hidden, unless the text also shows the serial number on its own.
+
+MACs, serial numbers and WWNs are numbered, so you can still tell devices apart:
+
+```
+$ echo "a 00:00:5e:00:53:01, b 00:00:5e:00:53:02, a again 0000.5e00.5301" | redacted
+$ pbpaste
+a <mac-1>, b <mac-2>, a again <mac-1>
+```
+
+**The numbers start at 1 on every run.** `<mac-1>` in two results can be two different devices. To compare devices across commands, clean the output in one go: `ssh server 'ip link; ip neigh' 2>&1 | redacted`.
 
 ## What it keeps
 
-Private IPs, hostnames, usernames, file paths, MAC addresses, public keys and SSH fingerprints.
+- Private IPs, hostnames, usernames and file paths
+- Public keys, certificates and fingerprints
+- Broadcast and all-zero MAC addresses
+- UUIDs, which you need to match disks and VMs. A few kinds of ID are based on a MAC and still show it, such as version 1 UUIDs. Put those in your rules file if they matter to you.
 
 ## What it misses
 
 - Secrets with nothing to identify them, such as a random password alone on a line, or `echo hunter2 | sudo -S ...`
 - Unlabelled 40 or 64-digit hex values, because they look like git commits and checksums
 - Secrets split across lines, for example by tmux
-- Anything inside base64, compressed or encrypted text
+- Anything inside base64 (apart from private keys), compressed or encrypted text
+- MAC addresses written with no separators, such as `00005e005301`, because they look like Docker container IDs
+- MAC addresses made only of single digits, such as `1:2:3:4:5:6`, unless a word like `ether` or `at` comes right before them
+- Disk names in `/dev/disk/by-id` with no digit after the first word, because nothing there looks like a serial number
+- Private keys in base64 that come after other text, or have lost their `BEGIN` line
+- Wallet seed phrases, `{SSHA}` hashes and Cisco type 7 and 9 passwords
+- Links that are secret themselves, such as Healthchecks ping URLs
+- Passwords in commands it doesn't know, such as `chpasswd`, `zip -P`, `nmcli ... password x` or `psexec.py user:pass@host`
+
+It sometimes hides too much. For example, a date written as `26-12-30-17-44-00` looks exactly like a MAC address.
 
 It also can't tell what you meant to clear. See [Fix Cmd+K](#fix-cmdk).
 
@@ -134,7 +164,7 @@ To capture the terminal, Ghostty writes the raw text to a temp file and puts the
 
 ## Where it came from
 
-Written with AI help (Claude), then revised after a second AI reviewed it. The tests pass on macOS 27, and the Ghostty capture has been tried for real. **No person has reviewed the code yet.**
+Written with AI help (Claude), then revised after a second AI reviewed it. The test suite has passed on macOS 27 and Linux, but not every version was run on both. The Ghostty capture has been tried for real. **No person has reviewed the code yet.**
 
 Most useful things to check:
 
